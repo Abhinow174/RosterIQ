@@ -43,9 +43,16 @@ type Entry = {
   allocations: Allocation[]; is_manual_override?: boolean;
 };
 type Conflict = {
+  type?: string;
   date?: string; brand?: string; process?: string; brand_process_id?: string;
-  message: string; shortage?: number;
-  backup_candidates?: { name: string; remaining_capacity: number }[];
+  employee_id?: string; employee_name?: string;
+  week_start?: string; week_end?: string;
+  required?: number; expected?: number; actual?: number;
+  expected_status?: string; actual_status?: string;
+  message: string; shortage?: number; workload_units?: number;
+  backup_candidates?: { employee_id: string; name: string; assignment_type: string; proficiency: number; remaining_capacity: number }[];
+  blocked_candidates?: Record<string, number>;
+  repair_options?: { date: string; new_status: string; removed_allocations: number; reason: string }[];
 };
 type Validation = {
   is_valid: boolean;
@@ -55,6 +62,14 @@ type Validation = {
   uncovered_staff_slots: number;
   coverage_gaps: Conflict[];
   hard_violations: Conflict[];
+};
+type RepairPreview = {
+  base: Entry[];
+  baseData: Data | null;
+  month: string;
+  entries: Entry[];
+  validation: Validation;
+  title: string;
 };
 type Data = {
   employees: Employee[]; brands: Brand[]; pods: Pod[];
@@ -133,6 +148,10 @@ export default function Home() {
   const [data, setData] = useState<Data | null>(null);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [validation, setValidation] = useState<Validation | null>(null);
+  const [repairPreview, setRepairPreview] = useState<RepairPreview | null>(null);
+  useEffect(() => {
+    if (repairPreview) document.getElementById("repair-preview")?.scrollIntoView({behavior: "smooth", block: "nearest"});
+  }, [repairPreview]);
   const [meta, setMeta] = useState("");
   const [saved, setSaved] = useState<SavedRoster[]>([]);
   const [busy, setBusy] = useState(false);
@@ -166,6 +185,7 @@ export default function Home() {
     setLoading(true);
     setEntries([]);
     setValidation(null);
+    setRepairPreview(null);
     setData(null);
     setMeta("");
     setError("");
@@ -289,6 +309,147 @@ export default function Home() {
   const maxPodSize = Math.max(1, ...pods.map(p =>
     employees.filter(e => e.pod_id === p.id).length
   ));
+
+
+  function conflictLabel(c: Conflict) {
+    if (c.type === "coverage_gap") return "Staffing shortage";
+    if (c.type === "weekly_off") return "Weekly-off quota";
+    if (c.type === "overload") return "Workload limit";
+    if (c.type === "eligibility") return "Process eligibility";
+    if (c.type === "availability") return "Approved absence";
+    return readable(c.type || "Scheduling conflict");
+  }
+
+  function conflictAdvice(c: Conflict) {
+    switch (c.type) {
+      case "coverage_gap": return c.backup_candidates?.length
+        ? "Review an eligible replacement below. Each assignment is checked against the entire current roster."
+        : "No eligible working employee has sufficient free capacity. Review the blocked reasons, reassign an eligible employee, or regenerate the roster.";
+      case "weekly_off": return (c.actual ?? 0) > (c.expected ?? 0)
+        ? "Convert an extra weekly off in this week to a working day, without changing approved leave."
+        : "Give this employee the missing weekly off during the affected week. If no safe day is listed, transfer their work to eligible backups first.";
+      case "overload": return "Transfer allocations to eligible employees with spare capacity, until the total workload is within the daily limit. Revalidate coverage.";
+      case "eligibility": return "Remove the unqualified allocation and assign the process to an eligible working employee.";
+      case "availability": return "Restore the approved absence status and transfer the person's allocations to eligible working staff.";
+      case "unexpected_absence": return "Restore a valid working or weekly-off status, or enter an approved absence in Configuration.";
+      case "working_on_off": return "Remove allocations from the non-working day and arrange replacement coverage.";
+      case "closed_process": return "Remove the allocation; this process is closed on the specified date.";
+      case "workload_mismatch": return "Remove and reselect the process using its configured workload units.";
+      case "duplicate_allocation": return "Remove the duplicate allocation, keeping one valid assignment for this process.";
+      case "missing_entry": case "duplicate_entry": case "invalid_entry": case "invalid_status":
+        return "Review this employee/date. Regenerate the roster if the entry is missing, duplicated, or invalid.";
+      case "invalid_allocation": return "Remove the unknown process allocation and select an eligible configured process.";
+      default: return "Review the affected roster entry and validate the roster after making a correction.";
+    }
+  }
+
+  function showConflictCell(employeeId: string, day: string) {
+    const found = entryMap.get(`${employeeId}:${day}`);
+    setRepairPreview(null);
+    setPage("Monthly roster");
+    setQuery(employeeMap[employeeId]?.full_name || "");
+    setPod(""); setBrand(""); setProcess("");
+    setEditing(found ? { ...found, allocations: found.allocations.map(a => ({...a})) } : null);
+  }
+
+  function showConflictCoverage(c: Conflict) {
+    const requirement = c.brand_process_id ? requirementMap[c.brand_process_id] : undefined;
+    setRepairPreview(null);
+    setPod(""); setQuery("");
+    setBrand(requirement?.brand_id || "");
+    setProcess(requirement?.process_id || "");
+    setPage("Coverage");
+  }
+
+  function repairKey(c: Conflict) {
+    return JSON.stringify([c.type, c.employee_id || "", c.date || "", c.week_start || "", c.brand_process_id || ""]);
+  }
+
+  async function previewConflictRepair(
+    c: Conflict,
+    employeeId: string,
+    day: string,
+    action: { newStatus: string } | { assignmentType: string }
+  ) {
+    if (!validation || busy) return;
+    const original = entryMap.get(`${employeeId}:${day}`);
+    const person = employeeMap[employeeId];
+    if (!original || !person) { setError("The affected roster entry is missing. Refresh or regenerate first."); return; }
+    setError(""); setNotice(""); setRepairPreview(null);
+    const updated: Entry = { ...original, allocations: original.allocations.map(a => ({...a})), is_manual_override: true };
+    let description: string;
+    if ("newStatus" in action) {
+      const next = action.newStatus;
+      if ((original.status !== "working" && original.status !== "weekly_off") ||
+          (next !== "working" && next !== "weekly_off") || original.status === next) {
+        setError("The proposed weekly-off change is no longer applicable."); return;
+      }
+      updated.status = next;
+      updated.allocations = [];
+      description = `${person.full_name} · ${day} → ${STATUS[next]?.label || readable(next)}`;
+    } else {
+      const requirement = c.brand_process_id ? requirementMap[c.brand_process_id] : undefined;
+      if (!requirement || updated.status !== "working" ||
+          updated.allocations.some(a => a.brand_process_id === requirement.id) ||
+          updated.allocations.reduce((n,a) => n + a.workload_units,0) + requirement.workload_units > person.daily_capacity) {
+        setError("This employee no longer has sufficient capacity or is already assigned. Revalidate the roster."); return;
+      }
+      updated.allocations.push({ brand_process_id: requirement.id, workload_units: requirement.workload_units, is_backup: action.assignmentType !== "primary" });
+      description = `Assign ${person.full_name} to ${c.brand || ""} · ${c.process || ""} on ${day}`;
+    }
+    const nextEntries = entries.map(e =>
+      e.employee_id === employeeId && e.work_date === day ? updated : e);
+    const old = validation;
+    try {
+      setBusy(true);
+      const checked = await request<Validation>("/api/rosters/validate", {
+        method: "POST", body: JSON.stringify({year, month: monthNum, entries: nextEntries})
+      });
+      // Reject any new mandatory violation or worsened staffing shortage,
+      // rather than just trusting a smaller aggregate conflict count.
+      const hardCounts = new Map<string,number>();
+      old.hard_violations.forEach(item => {
+        const key = repairKey(item); hardCounts.set(key, (hardCounts.get(key) || 0) + 1);
+      });
+      let newHard = false;
+      for (const item of checked.hard_violations) {
+        const key = repairKey(item), remaining = hardCounts.get(key) || 0;
+        if (!remaining) newHard = true;
+        hardCounts.set(key, Math.max(0, remaining - 1));
+      }
+      const oldGaps = new Map(old.coverage_gaps.map(item => [repairKey(item), item.shortage || 0]));
+      const worsenedGap = checked.coverage_gaps.some(item => (item.shortage || 0) > (oldGaps.get(repairKey(item)) || 0));
+      const counterpart = (c.type === "coverage_gap" ? checked.coverage_gaps : checked.hard_violations)
+        .find(item => repairKey(item) === repairKey(c));
+      const improved = !counterpart || (c.type === "coverage_gap"
+        ? (counterpart.shortage || 0) < (c.shortage || 0)
+        : Math.abs((counterpart.actual ?? 0) - (counterpart.expected ?? 0)) <
+          Math.abs((c.actual ?? 0) - (c.expected ?? 0)));
+      if (newHard || worsenedGap || !improved) {
+        setError("Proposed fix rejected: it did not improve the selected conflict without introducing another mandatory issue or coverage shortage.");
+        return;
+      }
+      setRepairPreview({base: entries, baseData: data, month, entries: nextEntries, validation: checked, title: description});
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function applyConflictRepair() {
+    if (!repairPreview) return;
+    if (repairPreview.base !== entries || repairPreview.baseData !== data || repairPreview.month !== month) {
+      setRepairPreview(null);
+      setError("The roster or configuration changed after preview. Please preview the repair again.");
+      return;
+    }
+    setEntries(repairPreview.entries);
+    setValidation(repairPreview.validation);
+    setMeta("Manual repair · server validated");
+    setNotice("Validated repair applied to the draft. Save the roster to persist the changes.");
+    setRepairPreview(null);
+  }
 
   async function generate() {
     setBusy(true);
@@ -836,19 +997,58 @@ export default function Home() {
               </section>
             </>}
 
-            {page === "Conflicts" && <section className="card">
-              <div className="card-head"><h2>Conflict centre</h2><span className="pill">{conflicts.length} issues</span></div>
-
+            {page === "Conflicts" && <section className="card conflict-centre">
+              <div className="card-head"><div><h2>Conflict centre</h2><p className="muted">Review the affected entries and validate corrections before applying them.</p></div><span className="pill">{conflicts.length} {conflicts.length === 1 ? "issue" : "issues"}</span></div>
+              {repairPreview && <div id="repair-preview" className="repair-preview">
+                <div><strong><CheckCircle2 size={17}/> Server-validated proposal</strong><p>{repairPreview.title}</p>
+                  <p className="muted">Uncovered slots: {validation?.uncovered_staff_slots ?? 0} → {repairPreview.validation.uncovered_staff_slots} · Mandatory violations: {validation?.hard_violations.length ?? 0} → {repairPreview.validation.hard_violations.length}</p>
+                  <small>Changes apply to the draft only. Save separately to persist.</small></div>
+                <div className="repair-actions"><button className="button" onClick={()=>setRepairPreview(null)}>Cancel</button><button className="button primary" disabled={busy} onClick={applyConflictRepair}>Apply validated fix</button></div>
+              </div>}
               {!validation ? <div className="empty"><ShieldAlert size={36}/><h3>No validation results</h3><p>Generate or validate a roster first.</p></div>
                 : conflicts.length === 0 ? <div className="empty positive"><CheckCircle2 size={44}/><h3>All constraints satisfied</h3><p>No coverage gaps or mandatory scheduling violations detected.</p></div>
-                : conflicts.map((c, index) => <div className="conflict-item" key={index}>
-                  <AlertTriangle size={21}/>
-                  <div><strong>{c.message}</strong><p>{c.date} {c.brand && `· ${c.brand}`} {c.process && `· ${c.process}`}</p>
-                    {c.backup_candidates?.length ? <div className="recommendations">
-                      {c.backup_candidates.map(candidate => <span className="pill" key={candidate.name}>{candidate.name} · {candidate.remaining_capacity} units free</span>)}
-                    </div> : <small className="muted">No immediately available backup recommendation.</small>}
-                  </div>
-                </div>)}
+                : conflicts.map((c, index) => {
+                  const employee = c.employee_id ? employeeMap[c.employee_id] : undefined;
+                  const personName = c.employee_name || employee?.full_name;
+                  const requirement = c.brand_process_id ? requirementMap[c.brand_process_id] : undefined;
+                  const units = c.workload_units ?? requirement?.workload_units;
+                  const rule = typeof c.expected === "number" ? c.expected : c.required;
+                  const focusDay = c.date || c.week_start;
+                  return <article className="conflict-detail" key={`${repairKey(c)}-${index}`}>
+                    <div className="conflict-title"><AlertTriangle size={20}/><div><span className="conflict-kind">{conflictLabel(c)}</span><h3>{c.message}</h3>
+                      <div className="muted conflict-context">{[personName, employee?.employee_code, employee ? podMap[employee.pod_id]?.name : undefined, c.date, c.week_start ? `${c.week_start} – ${c.week_end || "week end"}` : undefined, c.brand, c.process].filter(Boolean).join(" · ") || "Roster-level issue"}</div></div>
+                      <span className="conflict-severity">{c.type === "coverage_gap" ? "Coverage" : "Mandatory rule"}</span></div>
+                    <div className="conflict-metrics">
+                      {rule !== undefined && <div><small>{c.type === "overload" ? "Capacity (units)" : "Required"}</small><strong>{rule}</strong></div>}
+                      {c.actual !== undefined && <div><small>{c.type === "overload" ? "Workload (units)" : "Actual"}</small><strong>{c.actual}</strong></div>}
+                      {c.shortage !== undefined && <div><small>Missing staff</small><strong>{c.shortage}</strong></div>}
+                      {c.type === "weekly_off" && c.expected !== undefined && c.actual !== undefined && <div><small>{c.actual > c.expected ? "Extra weekly offs" : "Missing weekly offs"}</small><strong>{Math.abs(c.actual-c.expected)}</strong></div>}
+                      {c.expected_status && <div><small>Expected status</small><strong>{STATUS[c.expected_status]?.label || readable(c.expected_status)}</strong></div>}
+                      {c.actual_status && <div><small>Actual status</small><strong>{STATUS[c.actual_status]?.label || readable(c.actual_status)}</strong></div>}
+                      {c.type === "coverage_gap" && units !== undefined && <div><small>Units per assignment</small><strong>{units}</strong></div>}
+                    </div>
+                    <div className="conflict-advice"><strong>Recommended action</strong><p>{conflictAdvice(c)}</p></div>
+                    {c.backup_candidates?.length ? <div className="repair-candidates">
+                      {c.backup_candidates.map(candidate => <div className="repair-candidate" key={candidate.employee_id || candidate.name}>
+                        <div><strong>{candidate.name}</strong><small>{readable(candidate.assignment_type || "eligible")} · {candidate.remaining_capacity} units available{units !== undefined ? ` · ${candidate.remaining_capacity-units} after assignment` : ""}</small></div>
+                        <div className="repair-actions"><button className="button" disabled={!c.date || !candidate.employee_id || busy} onClick={()=>c.date && showConflictCell(candidate.employee_id,c.date)}>View cell</button>
+                        <button className="button primary" disabled={!c.date || !candidate.employee_id || busy} onClick={()=>c.date && previewConflictRepair(c,candidate.employee_id,c.date,{assignmentType:candidate.assignment_type})}>Preview fix</button></div>
+                      </div>)}
+                    </div> : null}
+                    {c.blocked_candidates && Object.keys(c.blocked_candidates).length > 0 && <p className="muted">Other eligible employees blocked: {Object.entries(c.blocked_candidates).map(([reason,count])=>`${count} ${readable(reason)}`).join(" · ")}</p>}
+                    {c.repair_options?.length ? <div className="repair-candidates">
+                      {c.repair_options.map(option => <div className="repair-candidate" key={option.date}>
+                        <div><strong>{option.date} · {STATUS[option.new_status]?.label || readable(option.new_status)}</strong><small>{option.reason}</small></div>
+                        <div className="repair-actions"><button className="button" disabled={!c.employee_id || busy} onClick={()=>c.employee_id && showConflictCell(c.employee_id,option.date)}>View cell</button>
+                        <button className="button primary" disabled={!c.employee_id || busy} onClick={()=>c.employee_id && previewConflictRepair(c,c.employee_id,option.date,{newStatus:option.new_status})}>Preview fix</button></div>
+                      </div>)}
+                    </div> : null}
+                    <div className="repair-actions conflict-footer">
+                      {c.employee_id && focusDay && <button className="button" disabled={busy} onClick={()=>showConflictCell(c.employee_id!,focusDay)}>View in roster <ArrowUpRight size={13}/></button>}
+                      {c.type === "coverage_gap" && <button className="button" disabled={busy} onClick={()=>showConflictCoverage(c)}>View process coverage <ArrowUpRight size={13}/></button>}
+                    </div>
+                  </article>;
+                })}
             </section>}
           </>}
         </div>

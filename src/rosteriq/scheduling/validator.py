@@ -20,6 +20,13 @@ def validate_roster(data, entries):
     workloads = defaultdict(int)
 
     def violation(kind, message, **details):
+        person = employees.get(details.get("employee_id"))
+        if person:
+            details.setdefault("employee_name", person["full_name"])
+        requirement = bp.get(details.get("brand_process_id"))
+        if requirement:
+            details.setdefault("brand", ctx["brands"][requirement["brand_id"]]["name"])
+            details.setdefault("process", ctx["processes"][requirement["process_id"]]["code"])
         violations.append({
             "type": kind,
             "message": message,
@@ -34,14 +41,16 @@ def validate_roster(data, entries):
         if eid not in employees or day not in ctx["days"]:
             violation(
                 "invalid_entry",
-                "Unknown employee or date outside roster"
+                "Unknown employee or date outside roster",
+                employee_id=eid, date=str(day)
             )
             continue
 
         if key in entries_by_key:
             violation(
                 "duplicate_entry",
-                "Duplicate employee-date entry"
+                "Duplicate employee-date entry",
+                employee_id=eid, date=str(day)
             )
             continue
 
@@ -55,7 +64,8 @@ def validate_roster(data, entries):
         }:
             violation(
                 "invalid_status",
-                "Unknown working status"
+                "Unknown working status",
+                employee_id=eid, date=str(day), actual_status=status
             )
 
         required_status = ctx["unavailable"].get(key)
@@ -65,7 +75,9 @@ def validate_roster(data, entries):
                 "availability",
                 "Approved absence was not respected",
                 employee_id=eid,
-                date=str(day)
+                date=str(day),
+                expected_status=required_status,
+                actual_status=status
             )
 
         if not required_status and status not in {
@@ -75,7 +87,8 @@ def validate_roster(data, entries):
                 "unexpected_absence",
                 "Absence has no approved record",
                 employee_id=eid,
-                date=str(day)
+                date=str(day),
+                actual_status=status
             )
 
         seen = set()
@@ -86,14 +99,16 @@ def validate_roster(data, entries):
             if pid not in bp:
                 violation(
                     "invalid_allocation",
-                    "Unknown brand-process"
+                    "Unknown brand-process",
+                    employee_id=eid, date=str(day), brand_process_id=pid
                 )
                 continue
 
             if pid in seen:
                 violation(
                     "duplicate_allocation",
-                    "Duplicate process allocation"
+                    "Duplicate process allocation",
+                    employee_id=eid, date=str(day), brand_process_id=pid
                 )
                 continue
 
@@ -104,7 +119,10 @@ def validate_roster(data, entries):
                     "working_on_off",
                     "Allocation on a non-working day",
                     employee_id=eid,
-                    date=str(day)
+                    date=str(day),
+                    brand_process_id=pid,
+                    actual_status=status,
+                    expected_status=required_status or status
                 )
                 continue
 
@@ -112,7 +130,9 @@ def validate_roster(data, entries):
                 violation(
                     "eligibility",
                     "Employee is not qualified for this process",
-                    employee_id=eid
+                    employee_id=eid,
+                    date=str(day),
+                    brand_process_id=pid
                 )
                 continue
 
@@ -120,7 +140,9 @@ def validate_roster(data, entries):
                 violation(
                     "closed_process",
                     "Allocation to a closed process",
-                    date=str(day)
+                    employee_id=eid,
+                    date=str(day),
+                    brand_process_id=pid
                 )
                 continue
 
@@ -129,7 +151,8 @@ def validate_roster(data, entries):
             if allocation["workload_units"] != expected_units:
                 violation(
                     "workload_mismatch",
-                    "Allocation workload does not match requirements"
+                    "Allocation workload does not match requirements",
+                    employee_id=eid, date=str(day), brand_process_id=pid, expected=expected_units, actual=allocation["workload_units"]
                 )
 
             coverage[(pid, day)].add(eid)
@@ -140,7 +163,9 @@ def validate_roster(data, entries):
                 "overload",
                 "Employee daily capacity exceeded",
                 employee_id=eid,
-                date=str(day)
+                date=str(day),
+                expected=employees[eid]["daily_capacity"],
+                actual=workloads[key]
             )
 
     for eid, employee in employees.items():
@@ -171,13 +196,40 @@ def validate_roster(data, entries):
             )
 
             if actual != expected:
+                repair_options = []
+                for d in available_days:
+                    current = entries_by_key.get((eid, d))
+                    if not current:
+                        continue
+                    allocations = current.get("allocations", [])
+                    if actual > expected and current["status"] == "weekly_off":
+                        repair_options.append({
+                            "date": str(d), "new_status": "working",
+                            "removed_allocations": 0,
+                            "reason": "Convert this extra weekly off into an available working day. No work is assigned automatically."
+                        })
+                    elif actual < expected and current["status"] == "working":
+                        safe = all(
+                            len(coverage[(a["brand_process_id"], d)] - {eid})
+                            >= ctx["requirements"].get((a["brand_process_id"], d), 0)
+                            for a in allocations
+                        )
+                        if safe:
+                            repair_options.append({
+                                "date": str(d), "new_status": "weekly_off",
+                                "removed_allocations": len(allocations),
+                                "reason": "This day can become a weekly off without reducing covered staffing below the requirement."
+                            })
+                repair_options.sort(key=lambda option: (option["removed_allocations"], option["date"]))
                 violation(
                     "weekly_off",
                     "Weekly-off quota was not satisfied",
                     employee_id=eid,
                     week_start=str(week[0]),
+                    week_end=str(week[-1]),
                     expected=expected,
-                    actual=actual
+                    actual=actual,
+                    repair_options=repair_options[:7]
                 )
 
     total_required = 0
@@ -208,12 +260,12 @@ def validate_roster(data, entries):
 
             entry = entries_by_key.get((eid, day))
 
-            if not entry or entry["status"] != "working":
-                blocked["not_working"] += 1
-                continue
-
             if (eid, day) in ctx["unavailable"]:
                 blocked["approved_absence"] += 1
+                continue
+
+            if not entry or entry["status"] != "working":
+                blocked["not_working"] += 1
                 continue
 
             remaining = (
@@ -250,6 +302,7 @@ def validate_roster(data, entries):
             "required": required,
             "actual": actual,
             "shortage": required - actual,
+            "workload_units": requirement["workload_units"],
             "message": (
                 f"{brand['name']} requires {required} "
                 f"staff for {process['code']}, "

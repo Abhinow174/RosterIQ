@@ -388,3 +388,29 @@ select, .field input { background: white; border: 1px solid #dce2ec; border-radi
 .coverage-process {display:block;font-size:10px;color:#828895;margin-top:2px;}
 .coverage-pending {background:#eef0f8;color:#606b8f;}
 .drawer .field input[type=checkbox] {width:17px;height:17px;accent-color:#5365bb;}
+
+/* Actionable conflict centre */
+.conflict-centre .card-head p { margin: 5px 0 0; }
+.conflict-detail { border-top: 1px solid #e5e8ed; padding: 22px 0; display: grid; gap: 15px; }
+.conflict-title { display: flex; gap: 12px; align-items: flex-start; }
+.conflict-title > svg { color: #a76619; margin-top: 5px; flex-shrink: 0; }
+.conflict-title > div { flex: 1; min-width: 0; }
+.conflict-title h3 { font-size: 15px; line-height: 1.45; margin: 4px 0 5px; }
+.conflict-kind { font-size: 11px; color: #747b88; text-transform: capitalize; }
+.conflict-context { font-size: 13px; line-height: 1.5; }
+.conflict-severity { font-size: 11px; color: #9a4c27; background: #fdf1e9; padding: 5px 9px; border-radius: 5px; flex-shrink: 0; }
+.conflict-metrics { display: flex; flex-wrap: wrap; gap: 8px; }
+.conflict-metrics > div { display: flex; flex-direction: column; gap: 5px; min-width: 108px; border: 1px solid #e5e8ed; border-radius: 7px; padding: 9px 13px; }
+.conflict-metrics small { color: #687080; font-size: 11px; }
+.conflict-metrics strong { font-size: 16px; }
+.conflict-advice { background: #f6f7fa; border: 1px solid #e8eaf0; border-radius: 7px; padding: 12px; }
+.conflict-advice p, .repair-preview p { margin: 5px 0; font-size: 13px; line-height: 1.5; }
+.repair-candidates { display: grid; gap: 8px; }
+.repair-candidate, .repair-preview { display: flex; justify-content: space-between; align-items: center; gap: 14px; border: 1px solid #e5e8ed; padding: 13px; border-radius: 7px; flex-wrap: wrap; }
+.repair-candidate > div:first-child { flex: 1; min-width: 180px; }
+.repair-candidate small { display: block; color: #697384; margin-top: 6px; line-height: 1.5; }
+.repair-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.repair-preview { background: #eef8f4; border-color: #c7e8d8; margin: 12px 0 20px; }
+.repair-preview strong { display: flex; align-items: center; gap: 6px; color: #246b51; }
+.conflict-footer { margin-top: 2px; }
+@media (max-width: 700px) { .conflict-severity { display: none; } }
