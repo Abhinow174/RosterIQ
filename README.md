@@ -1,102 +1,143 @@
-# RosterIQ — Smart Roster Management System
+# RosterIQ
 
-**Datastraw AI + Tech Internship Assessment**  
-**Author:** Abhinav Roshan Singh
+**Constraint-powered workforce scheduling for multi-brand operations.**
 
-RosterIQ is a browser-based workforce planning tool that generates and validates monthly schedules across multiple client brands, processes, and operational pods. Rather than treating the roster as a calendar, it models resource allocation as a constraint optimisation problem.
+RosterIQ is a full-stack workforce planning application I built to turn a complex monthly scheduling problem into a practical, interactive operations dashboard. It generates staff rosters, checks staffing coverage, detects rule violations, and helps a manager resolve conflicts without manually rebuilding an entire spreadsheet.
 
-> The demonstration workspace uses fictional employees and brands. Administrative credentials are shared privately with evaluators, not stored in this repository.
+[Live application](https://roster-iq-lime.vercel.app) · [Interactive API docs](https://rosteriq-wl4w.onrender.com/docs) · [Architecture & approach](docs/approach.md)
 
-## Demo links
+> The live demo uses a fictional workforce. Administrative credentials are shared privately; public preview endpoints do not require the database secret key. The free backend may take a moment to wake up.
 
-- Application: https://roster-iq-lime.vercel.app
-- Backend API: https://rosteriq-wl4w.onrender.com
-- LinkedIn: https://www.linkedin.com/in/abhinavsingh174/
+## What I built
+
+| Employees | Client brands | Operational pods | Brand-process requirements |
+| :---: | :---: | :---: | :---: |
+| **35** | **25** | **5** | **100** |
+
+### A representative local optimisation run
+
+| Solver status | Coverage | Hard-rule violations | Solver time |
+| :---: | :---: | :---: | :---: |
+| **OPTIMAL** | **100%** | **0** | **1.4 s** |
+
+Generated **1,085 employee-day entries** and **2,640 process allocations** for January 2027 on my MacBook. These are observed local test results, not guarantees for every dataset or the free cloud deployment.
+
+The most interesting part of this project was not displaying a roster. It was modelling how an employee's availability affects every client, process and team that depends on them, and then making the resulting decisions understandable to a human manager.
 
 ## Features
 
-- Monthly roster generation with Google OR-Tools CP-SAT.
-- 35 employees, 25 brands, five pods, four process categories, and 100 brand-process combinations.
-- Many-to-many employee eligibility, primary and backup allocations.
-- Brand and process-specific calendars, public holidays, and date-specific staffing overrides.
-- Mandatory weekly offs, approved leave, compensatory offs, and unavailability.
-- Employee preferences, capacity limits, and primary-resource preference.
-- Strict optimisation and best-effort fallback for infeasible coverage.
-- Independent validation, detailed conflict diagnostics, ranked backup candidates, and server-validated repair previews.
-- Company, pod, brand, process, and employee-focused schedule views.
-- Manual edits with revalidation, daily coverage view, and CSV export.
-- Administrative configuration and atomic versioned roster saving in Supabase.
+- **Automatic monthly scheduling:** optimisation considers staff availability, employee–process eligibility, capacity, weekly offs, holidays, leave, comp-offs and process-specific operating calendars.
+- **Interactive roster:** view the company-wide schedule or filter by pod, employee, brand and process; inspect and edit individual employee-day allocations.
+- **Coverage analytics:** identify which brand-process requirements are covered on every operating day.
+- **Actionable conflict resolution:** see the affected employee, date or process, required versus actual values, ranked backup candidates and proposed fixes. Preview repairs against the independent server validator before applying them.
+- **Configurable workforce:** manage employees, brands, pods, assignments, operating rules, exceptions and preferences without changing the scheduling code.
+- **Persistent roster versions:** save validated drafts through a restricted database function, load saved schedules and export a roster to CSV.
+- **Graceful handling of infeasibility:** explicitly report uncovered staffing requirements when a fully covered solution cannot be found.
 
-## Technology and architecture
+## How it works
 
-| Layer | Technology |
-|---|---|
-| Frontend | Next.js, TypeScript, CSS, Lucide |
-| Backend | FastAPI, Python, HTTPX |
-| Optimisation | Google OR-Tools CP-SAT |
-| Database | Supabase PostgreSQL |
-| Data access | Supabase REST API / PostgREST and PostgreSQL RPC |
-| Database lifecycle | Supabase CLI versioned SQL migrations |
-| Dependencies | uv and npm lockfiles |
-| Deployment | Render (API) and Vercel (frontend) |
-| Testing | Pytest, API smoke script, Next.js production build |
-
-```text
-Browser / Next.js
-       |
-       | REST API
-       v
-FastAPI
-       |
-       +---- Data service -> Supabase PostgreSQL
-       |
-       +---- CP-SAT scheduling engine
-       |
-       +---- Independent validator
-       |
-       +---- Atomic save_roster RPC -> persisted roster
+```mermaid
+flowchart LR
+    U["Operations workspace"] --> F["Next.js frontend"]
+    F <-->|REST API| A["FastAPI"]
+    A <--> D[("Supabase PostgreSQL")]
+    A --> S["CP-SAT scheduler"]
+    S --> V["Independent validator"]
+    A --> V
+    V --> A
+    A --> R["Atomic roster save"]
+    R --> D
 ```
 
-The frontend never receives the Supabase secret key. All privileged database access is server-side.
+The frontend sends configuration and scheduling requests to FastAPI. The backend loads the relevant monthly data, constructs the optimisation problem and returns a generated roster with independent validation results.
 
-## Data model
+### 1. Model the real constraints
 
-- **pods / employees:** employees belong to pods; pods reference a lead.
-- **brands / processes / brand_processes:** brand-process records connect client requirements to reusable process types, operating calendars and staffing needs.
-- **assignments:** connects qualified employees to brand-process records and distinguishes primary and backup resources.
-- **leaves / holidays / preferences / coverage_overrides:** scheduling restrictions and preferences.
-- **rosters / roster_entries / roster_allocations:** versioned monthly schedules, employee-day availability and actual daily assignments.
+I chose **Google OR-Tools CP-SAT** because roster generation is a discrete optimisation problem. Boolean variables represent whether an employee works on a given date and whether they cover a particular brand-process requirement. The model only creates allocation variables for eligible employee/process combinations.
 
-Eligibility and actual daily allocation are intentionally separated. An employee can be qualified for many processes without being scheduled on all of them.
+| Hard constraints | Optimisation preferences |
+| :--- | :--- |
+| Approved absence and employee availability | Primary rather than backup allocations |
+| Mandatory weekly-off quota | Higher proficiency |
+| Qualification for the assigned process | Same-pod assignments |
+| Daily workload capacity | Preferred working and off dates |
+| Process operating calendar | |
+| Minimum staffing in strict mode | |
 
-## Scheduling approach
+### 2. Handle impossible scenarios explicitly
 
-A Boolean working-day variable represents whether employee e works on date d. A Boolean allocation variable represents whether e is allocated to a specific brand-process on d. Variables are created only for eligible employees and processes that need coverage.
+The scheduler first attempts to satisfy strict staffing requirements. If no solution is found, a best-effort model uses shortage variables to minimise uncovered staff slots while preserving mandatory availability, rest, eligibility and capacity constraints. An optimisation timeout is not reported as proof of infeasibility.
 
-### Mandatory constraints
+### 3. Validate and repair
 
-- Approved absences cannot be assigned work.
-- Employees receive their configured weekly-off quota.
-- Allocations require a working employee and an eligible assignment.
-- Daily allocation workloads must fit the employee's capacity.
-- Closed processes do not receive allocations.
-- In strict mode, each operating process meets its required staffing.
+A separate validator checks the employee-day records and allocations, including manual edits, rather than treating the solver's result as automatically correct.
 
-### Preferences and objective
+For example, marking a working employee as unavailable can create shortages in several processes on the same date. RosterIQ identifies those shortages, recommends eligible working employees with sufficient remaining capacity, and previews repairs against the entire roster. A proposed repair is rejected if it creates a new mandatory violation or worsens coverage; an accepted repair updates the draft, not the saved roster, until a manager explicitly saves it.
 
-Primary assignments, higher proficiency, same-pod work and preferred working/off dates receive favourable objective scores.
+## Tech stack
 
-If strict scheduling is proven infeasible or cannot return a solution within its time limit, the planner attempts a best-effort model. Staff shortages are penalised more heavily than all secondary penalties combined. Leave, eligibility, capacity and weekly-off constraints remain mandatory.
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | Next.js, TypeScript, CSS, Lucide |
+| **Backend** | Python 3.12, FastAPI, HTTPX |
+| **Optimisation** | Google OR-Tools CP-SAT |
+| **Database** | Supabase PostgreSQL, PostgREST, PostgreSQL RPC |
+| **Infrastructure** | Vercel, Render, Supabase CLI |
+| **Tooling & tests** | uv, npm, Pytest, API smoke tests, Next.js production build |
 
-The independent validator checks the roster after solving or manual editing. Best-effort coverage gaps remain explicit, and incomplete rosters are not presented as fully valid. A timeout is not treated as proof of infeasibility.
+Privileged database access is server-side. The Supabase secret key is never sent to the frontend.
 
-## Local setup
+## Database design
 
-Requirements: Python 3.12, uv, Node.js (a version supported by the frontend lockfile; Node 22 recommended), npm, and access to a Supabase project.
+The relational model separates who is qualified to do a task from who is actually scheduled to do it on a specific date.
+
+```text
+pods ── employees
+  │        │
+  │     assignments ─── brand_processes ─── processes
+  │                          │
+  └──── brands ──────────────┘
+
+leaves · holidays · preferences · coverage_overrides
+                         │
+                  scheduling engine
+                         │
+         rosters → roster_entries → roster_allocations
+```
+
+- **Employees and pods:** employees belong to operational pods; each pod references a lead.
+- **Brands and processes:** reusable process types are connected to each client's operating calendar and minimum staffing through brand-process records.
+- **Assignments:** many-to-many eligibility, including primary and backup roles and proficiency.
+- **Scheduling inputs:** holidays, leave, preferences and date-specific coverage overrides.
+- **Roster history:** versioned rosters contain employee-day entries and their actual process allocations.
+
+This makes new employees, skills, clients and staffing rules data changes rather than hard-coded solver changes.
+
+## Try the demo
+
+1. Open the [live application](https://roster-iq-lime.vercel.app) and select **January 2027**.
+2. Generate a monthly roster and inspect the coverage dashboard.
+3. Open a working employee's cell and change their status to weekly off.
+4. Apply and validate the change, then open **Conflicts**.
+5. Review an eligible repair, click **Preview fix**, and apply it if validated.
+6. Export the roster or save it using the private administrative key.
+
+A draft can contain conflicts; it is not presented as a fully valid roster. Unsaved changes do not update the database.
+
+## Run locally
+
+**Prerequisites:** Python 3.12, [uv](https://docs.astral.sh/uv/), Node.js (22 recommended), npm, and a Supabase project.
+
+Clone the repository:
+
+```bash
+git clone https://github.com/Abhinow174/RosterIQ.git
+cd RosterIQ
+```
 
 ### Database
 
-Create a Supabase project, install the project CLI and link it:
+Install the Supabase CLI dependency and link your own project.
 
 ```bash
 npm ci
@@ -105,33 +146,34 @@ npx supabase link --project-ref YOUR_PROJECT_REF
 npx supabase db push --remote --dry-run --skip-vault
 ```
 
-Review the pending migrations, then apply them **only to your intended project**:
+After reviewing the pending migrations and confirming the destination, apply them:
 
 ```bash
 npx supabase db push --remote --yes --skip-vault
 ```
 
-The migrations create the schema, sample data, atomic save function and calendar overrides. Do not apply sample-data migrations to an unrelated production database.
+The migrations include the schema, fictional sample data, atomic save function and calendar overrides. Do not push sample-data migrations to an unrelated or production database.
 
 ### Backend
+
+From the repository root:
 
 ```bash
 uv sync --locked
 cp .env.example .env
 ```
 
-Fill the Supabase URL, publishable key, server-side secret key and a strong private administrative key in the local .env file. Set FRONTEND_URL to the frontend origin. Never commit secrets.
+Populate the environment file with your own Supabase project URL, publishable key, server-side secret key and private administrative key. Set `FRONTEND_URL` to the frontend origin. Never commit credentials.
 
 ```bash
 uv run uvicorn rosteriq.main:app --app-dir src --reload
 ```
 
-Backend: http://localhost:8000  
-OpenAPI documentation: http://localhost:8000/docs
+API: [localhost:8000](http://localhost:8000) · Swagger: [localhost:8000/docs](http://localhost:8000/docs)
 
 ### Frontend
 
-In another terminal:
+In a second terminal:
 
 ```bash
 cd frontend
@@ -140,79 +182,101 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open http://localhost:3000.
+Open [localhost:3000](http://localhost:3000).
 
-### Testing
+### Tests
 
-From the repository root:
+Run from the repository root:
 
 ```bash
 PYTHONPATH=src uv run pytest -q tests/test_scheduling.py tests/test_conflict_details.py
 PYTHONPATH=src uv run python scripts/test_scheduler.py
 uv run python scripts/smoke_api.py
-cd frontend && npm run build
+(cd frontend && npm run build)
 ```
 
-The synthetic tests require no database connection. The live-data and API tests use the configured fictional demo database; they do not persist generated rosters. The API smoke test requires the backend to be running.
+Synthetic tests do not require a database connection. The live-data and API tests use the configured fictional demo database and do not persist generated rosters. The API smoke test requires a running backend.
 
 ### Deployment
 
-The root render.yaml contains the API service configuration. Set the backend environment variables in Render, and set NEXT_PUBLIC_API_URL in Vercel to the Render HTTPS URL. Deploy Vercel with the frontend directory as its root. Update Render's FRONTEND_URL to the final Vercel origin.
+The repository includes `render.yaml` for the backend. Deploy the frontend on Vercel with `frontend` as its root and `NEXT_PUBLIC_API_URL` set to the Render API origin. Configure the backend's `FRONTEND_URL` with the Vercel origin and store server secrets only in Render or another backend environment.
 
-## Demonstration workflow
+## Engineering decisions and trade-offs
 
-1. Choose January 2027 and generate a roster.
-2. Inspect the roster and daily coverage view.
-3. Change a working cell to an off day and revalidate; examine conflicts.
-4. In Configuration, add an approved absence for somebody working on a date.
-5. Review validation and backup candidates, then regenerate.
-6. Review coverage, save a version with the administrative key, or export CSV.
-7. Remove any temporary demonstration absence when finished.
+<details>
+<summary><strong>1. How did I model employees, brands, processes, pods and their relationships?</strong></summary>
 
-## Tell us how you think
+I used PostgreSQL because the domain contains both hierarchical and many-to-many relationships. Employees and brands belong to pods. A separate brand-process table models a client's process-specific requirements. Assignments connect qualified employees to these requirements, distinguishing primary resources from backups. Actual daily allocations live separately against employee-day roster entries, so eligibility and scheduling are not conflated.
 
-### 1. How did you model employees, brands, processes, pods, and their relationships?
+</details>
 
-I used a relational PostgreSQL schema because these entities have shared and many-to-many relationships. Employees and brands belong to pods. A separate brand_processes table represents each client's actual process requirements. Assignments connect employees and brand-process combinations, including primary and backup eligibility. This allows adding new resources and processes without changing the solver code. Actual daily allocations are stored separately against employee-day roster entries.
+<details>
+<summary><strong>2. How does the system generate and validate a roster?</strong></summary>
 
-### 2. How does the system generate a roster and determine whether it satisfies the required constraints?
+The backend loads monthly data, builds a calendar and availability map, then creates Boolean working and allocation variables. CP-SAT enforces availability, rest, eligibility, capacity and required process coverage in strict mode. Its objective favours primary staff, proficiency, local-pod assignments and requested working/off dates. An independent Python validator checks the returned roster and reports coverage, hard-rule violations and uncovered staffing requirements.
 
-The backend loads the selected month's data, builds a calendar and availability map, and creates Boolean working and allocation variables. CP-SAT enforces availability, rest, eligibility, daily capacity and required process coverage. An objective prefers primary staff, proficiency, local pod assignments and requested off/work dates. After solving, a separate Python validator checks the returned employee-day records and allocations. Its output contains coverage percentages, hard-rule violations and uncovered staffing requirements.
+</details>
 
-### 3. How did you handle single-resource brands and multi-resource brands?
+<details>
+<summary><strong>3. How did I handle single-resource and multi-resource brands?</strong></summary>
 
-A single-resource brand has one primary employee qualified for its processes, while multi-resource brands have two or three primary resources eligible for different or overlapping processes. The same relational assignment model supports both. Daily workload units allow one employee to cover multiple processes without exceeding capacity. A process can also require multiple staff on the same date. Backups are eligibility records rather than automatically assigned employees.
+A single-resource brand has one primary employee qualified for its processes, while a multi-resource brand has two or three primary resources eligible for separate or overlapping processes. Both fit the same relational assignment model. Workload units allow employees to cover multiple processes within daily capacity, while individual process requirements can require multiple employees on a date. Backup eligibility does not automatically mean someone has been assigned.
 
-### 4. What if an employee handling all processes for a brand is unavailable?
+</details>
 
-An approved leave or off day excludes that employee from the relevant allocations. The solver checks other eligible employees, their working status and daily capacity; if an eligible backup is available, it can be assigned. If no valid replacement exists, best-effort scheduling records the uncovered staff slots. The conflict centre reports the affected brand, process and date, along with eligible candidates that have capacity in the current schedule. Suggested replacements still require validation before committing multiple changes.
+<details>
+<summary><strong>4. What happens if a dedicated employee is unavailable?</strong></summary>
 
-### 5. How does the system handle conflicting requirements or insufficient staffing?
+Approved leave or an off day excludes them from allocations. The solver considers other eligible employees, working status and remaining capacity. If no valid replacement is available, the unresolved staff slots become explicit coverage gaps. The conflict centre shows the brand, process and date alongside ranked candidates; the manager can preview a replacement against the full roster before applying it.
 
-The engine first attempts strict scheduling. When this does not return a valid solution, a second model introduces explicit shortage variables. It minimises shortages without violating availability, mandatory rest, qualification or capacity. Shortages are then surfaced as coverage gaps. The solver distinguishes optimal, feasible, infeasible, unknown and invalid-model outcomes, so a time limit is not falsely reported as proof of infeasibility.
+</details>
 
-### 6. What was automated, and what stays under human control?
+<details>
+<summary><strong>5. How does the system handle conflicting requirements or insufficient staffing?</strong></summary>
 
-Automated tasks include loading configuration, generating rosters, applying scheduling constraints, identifying coverage gaps, ranking potential backups and checking manual edits. Managers control staffing rules, eligibility, approved leave, manual adjustments and persistent saves. This separation is intentional: the system cannot make decisions about contractual client requirements or employee exceptions without manager approval.
+Strict optimisation is attempted first. A fallback introduces shortage variables and minimises them without relaxing mandatory rest, qualification, availability or capacity. The validator surfaces uncovered slots as conflicts. Solver statuses distinguish optimal, feasible, infeasible, unknown and invalid-model results; a time limit is not confused with proof of infeasibility.
 
-### 7. If the company doubled its workforce and brand count, what would you change?
+</details>
 
-I would continue creating only eligible allocation variables and index the key database lookups. I would benchmark solver performance on larger representative datasets, tune worker counts and time limits, introduce warm starts or hints from previous rosters, and move optimisation into a background job queue. I would add caching or transactional configuration snapshots, pagination on large roster views, and operational monitoring rather than assuming the solve time grows linearly with the workforce.
+<details>
+<summary><strong>6. What is automated, and what remains under human control?</strong></summary>
 
-### 8. If I had one more week, what would I improve?
+Loading configuration, roster generation, constraint checks, conflict identification, backup ranking and repair validation are automated. Managers remain responsible for client staffing requirements, approved leave, eligibility, accepting suggested changes and saving roster versions. Automation should support these decisions rather than silently change contractual or employee rules.
 
-I would introduce Supabase Auth and role-based authorization for managers and pod leads, a proper publishing and approval workflow, shift start/end times for exact overlap detection, month-boundary rest continuity, and partial regeneration that preserves unchanged assignments. I would also extend automated tests with property-based testing, concurrent edits and larger performance benchmarks. Reliability and operational control would take priority over additional visual features.
+</details>
 
-## Assumptions and limitations
+<details>
+<summary><strong>7. What would I change if the workforce and brand count doubled?</strong></summary>
 
-- All sample employee and brand details are fictional.
-- Workload units approximate daily capacity rather than modelling real clock-based shift overlaps. A working day can contain zero allocations (standby).
-- A process calendar inherits its brand calendar unless explicitly overridden. A date-specific minimum overrides that calendar; zero closes the process for the date.
-- Mandatory weekly-off quotas are prorated for partial ISO weeks and capped by non-absence days. Rest across adjacent months is not yet modelled.
-- Approved leave is separate from weekly off. Comp-off and unavailability are separate statuses.
-- Backup eligibility is intentionally broad in the fictional seed dataset; actual workforce skill limits can be configured.
-- Saved rosters are validated before persistence, and drafts can contain coverage gaps. There is no full publishing/approval workflow yet.
-- Saved roster validation metadata reflects the rules used at the time of saving; configuration changes are separately revalidated against current rules.
-- Administrative key protection is a demo safeguard, not identity-based production authentication. Public preview endpoints must be used only with fictional data.
-- Cloud solver performance depends on infrastructure, data and time limits. Paid or dedicated infrastructure may be needed at larger scales.
+I would benchmark with larger representative datasets, tune CP-SAT time limits and worker counts, continue creating only eligible allocation variables, index database lookups and test solver hints from previous rosters. I would also introduce background optimisation jobs, caching or versioned configuration snapshots, paginated roster views and operational monitoring. Solve time need not grow linearly with workforce size.
 
+</details>
+
+<details>
+<summary><strong>8. What would I improve with an additional week?</strong></summary>
+
+I would implement identity-based authentication and role-based access for managers and pod leads, a publishing and approval workflow, exact shift start/end times, rest continuity across months and partial regeneration that preserves unchanged allocations. I would expand property-based, concurrency and performance testing before adding more visual features.
+
+</details>
+
+<details>
+<summary><strong>Assumptions and known limitations</strong></summary>
+
+- The sample workforce and clients are fictional.
+- Daily workload units approximate capacity; real clock-based shift overlaps are not modelled. Working days may include standby employees with zero allocations.
+- Process calendars inherit the brand calendar unless overridden. Date-specific staffing minima override that calendar, including closure when the minimum is zero.
+- Weekly-off quotas are prorated for partial ISO weeks and capped by available days; cross-month rest continuity is not yet modelled.
+- Approved leave, comp-off and unavailability are handled separately from weekly offs.
+- The sample dataset deliberately includes broad backup eligibility; actual skill limits are configurable.
+- Saves are validated before persistence; drafts may contain coverage gaps. A full publication and approval workflow is not yet implemented.
+- Saved validation metadata is a snapshot of the rules used when saving. Current configuration changes require revalidation.
+- An administrative key protects demo management operations. It is not a substitute for production role-based authentication.
+- Cloud solve time depends on compute capacity, dataset complexity and configured time limits.
+
+</details>
+
+---
+
+Built by **Abhinav Roshan Singh** · [GitHub](https://github.com/Abhinow174) · [LinkedIn](https://www.linkedin.com/in/abhinavsingh174/)
+
+Initially developed for a technical internship assessment, RosterIQ became a practical project in constraint programming, relational data modelling, API development, validation and full-stack cloud deployment.
