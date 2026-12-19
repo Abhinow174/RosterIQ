@@ -9,12 +9,14 @@ from rosteriq.scheduling.validator import validate_roster
 
 class RosterService:
 
-    def generate(self, year, month):
+    def generate(self, year, month, strategy="maximum_coverage", baseline_entries=None):
         data = data_service.get_month_data(year, month)
 
         result = generate_roster(
             data,
-            time_limit=max(5, min(60, int(os.getenv("ROSTER_SOLVER_TIME_LIMIT", "15"))))
+            time_limit=max(5, min(60, int(os.getenv("ROSTER_SOLVER_TIME_LIMIT", "15")))),
+            strategy=strategy,
+            baseline_entries=baseline_entries
         )
 
         result["year"] = year

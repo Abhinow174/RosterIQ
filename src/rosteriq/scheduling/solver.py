@@ -13,7 +13,15 @@ from rosteriq.scheduling.constraints import (
 from rosteriq.scheduling.validator import validate_roster
 
 
-def solve_model(data, best_effort=False, time_limit=20):
+STRATEGIES = {"maximum_coverage", "fair_scheduling", "employee_preferences", "minimum_disruption"}
+
+
+def solve_model(data, best_effort=False, time_limit=20,
+                strategy="maximum_coverage", baseline_entries=None):
+    if strategy not in STRATEGIES:
+        raise ValueError("Unknown scheduling strategy")
+    if strategy == "minimum_disruption" and not baseline_entries:
+        raise ValueError("Minimum disruption requires an existing roster")
     started = perf_counter()
     ctx = prepare(data)
 
@@ -28,6 +36,9 @@ def solve_model(data, best_effort=False, time_limit=20):
     penalties = []
     penalty_upper_bound = 0
     shortages = []
+    preference_penalties = []
+    preference_bound = 0
+    workday_totals = defaultdict(int)
 
     # Employee working-day variables
     for eid in employees:
@@ -51,6 +62,7 @@ def solve_model(data, best_effort=False, time_limit=20):
                 employee, week, available
             )
 
+            workday_totals[eid] += len(available) - quota
             model.add(
                 sum(work[eid, d] for d in available)
                 == len(available) - quota
@@ -134,21 +146,103 @@ def solve_model(data, best_effort=False, time_limit=20):
         weight = 4 * pref["priority"]
 
         if pref["preference_type"] == "prefer_off":
-            penalties.append(weight * work[eid, day])
+            preference_penalties.append(weight * work[eid, day])
         else:
-            penalties.append(
+            preference_penalties.append(
                 weight * (1 - work[eid, day])
             )
 
-        penalty_upper_bound += weight
+        preference_bound += weight
 
-    # Coverage has absolute priority in best-effort mode
-    coverage_weight = penalty_upper_bound + 1
+    # The legacy objective remains the default. Alternative objectives use
+    # lexicographic integer weights: a one-unit improvement to the priority
+    # objective outweighs every possible change to its secondary objective.
+    secondary = sum(penalties) + sum(preference_penalties)
+    secondary_bound = penalty_upper_bound + preference_bound
+    objective = secondary
+    objective_bound = secondary_bound
 
-    model.minimize(
-        coverage_weight * sum(shortages)
-        + sum(penalties)
-    )
+    if strategy == "employee_preferences":
+        objective = (penalty_upper_bound + 1) * sum(preference_penalties) + sum(penalties)
+        objective_bound = (penalty_upper_bound + 1) * preference_bound + penalty_upper_bound
+
+    elif strategy == "fair_scheduling":
+        # Capacity-normalised monthly load, not raw assignment count:
+        # employees with different daily limits or approved leave are comparable.
+        utilizations = []
+        weekend_offs = []
+        for eid, employee in employees.items():
+            capacity = employee["daily_capacity"] * workday_totals[eid]
+            if capacity <= 0:
+                continue
+            monthly_load = sum(
+                expr for day in days for expr in employee_allocations.get((eid, day), ())
+            )
+            utilization = model.new_int_var(0, 100, f"utilization_{eid}")
+            # floor(100 * monthly_load / capacity), with a constant denominator.
+            model.add(capacity * utilization <= 100 * monthly_load)
+            model.add(100 * monthly_load <= capacity * utilization + capacity - 1)
+            utilizations.append(utilization)
+
+            weekends = [day for day in days if day.weekday() >= 5
+                        and (eid, day) not in ctx["unavailable"]]
+            if weekends:
+                count = model.new_int_var(0, len(weekends), f"weekend_offs_{eid}")
+                model.add(count == sum(1 - work[eid, day] for day in weekends))
+                weekend_offs.append(count)
+
+        def spread(values, limit, name):
+            if len(values) < 2:
+                return 0
+            high = model.new_int_var(0, limit, f"{name}_max")
+            low = model.new_int_var(0, limit, f"{name}_min")
+            model.add_max_equality(high, values)
+            model.add_min_equality(low, values)
+            return high - low
+
+        weekend_limit = sum(day.weekday() >= 5 for day in days)
+        # One weekend-off difference has the weight of 10 utilisation points.
+        fairness = spread(utilizations, 100, "load") + 10 * spread(weekend_offs, weekend_limit, "weekend")
+        weight = secondary_bound + 1
+        objective = weight * fairness + secondary
+        objective_bound = weight * (100 + 10 * weekend_limit) + secondary_bound
+
+    elif strategy == "minimum_disruption":
+        old_status = {}
+        old_allocations = set()
+        day_set = set(days)
+        for entry in baseline_entries:
+            eid = entry["employee_id"]
+            day = date.fromisoformat(entry["work_date"])
+            if eid not in employees or day not in day_set:
+                continue
+            old_status[eid, day] = entry["status"]
+            old_allocations.update(
+                (eid, a["brand_process_id"], day) for a in entry.get("allocations", [])
+            )
+        if not old_status:
+            raise ValueError("Baseline must include employees and dates from this month's roster")
+        changes = []
+        for key, variable in work.items():
+            previous = old_status.get(key)
+            if key not in ctx["unavailable"] and previous in {"working", "weekly_off"}:
+                changes.append(1 - variable if previous == "working" else variable)
+                model.add_hint(variable, int(previous == "working"))
+        for key, variable in allocations.items():
+            previously_assigned = key in old_allocations
+            changes.append(1 - variable if previously_assigned else variable)
+            model.add_hint(variable, int(previously_assigned))
+        # Removed employees, newly mandatory absences and no-longer-eligible
+        # allocations may force changes independently of the decision variables.
+        weight = secondary_bound + 1
+        objective = weight * sum(changes) + secondary
+        objective_bound = weight * len(changes) + secondary_bound
+
+    # An extra uncovered staff slot is always worse than any secondary score.
+    # As with the original solver, FEASIBLE means an incumbent, not proof of
+    # objective optimality (including coverage in the fallback model).
+    coverage_weight = objective_bound + 1
+    model.minimize(coverage_weight * sum(shortages) + objective)
 
     solver = cp_model.CpSolver()
 
@@ -160,6 +254,7 @@ def solve_model(data, best_effort=False, time_limit=20):
 
     result = {
         "solver_status": solver.status_name(status),
+        "strategy": strategy,
         "mode": "best_effort" if best_effort else "strict",
         "solve_time_seconds": round(
             perf_counter() - started, 3
@@ -217,11 +312,13 @@ def solve_model(data, best_effort=False, time_limit=20):
     return result
 
 
-def generate_roster(data, time_limit=20):
+def generate_roster(data, time_limit=20, strategy="maximum_coverage", baseline_entries=None):
     strict = solve_model(
         data,
         best_effort=False,
-        time_limit=time_limit
+        time_limit=time_limit,
+        strategy=strategy,
+        baseline_entries=baseline_entries
     )
 
     if strict["solver_status"] in {
@@ -235,7 +332,9 @@ def generate_roster(data, time_limit=20):
     fallback = solve_model(
         data,
         best_effort=True,
-        time_limit=time_limit
+        time_limit=time_limit,
+        strategy=strategy,
+        baseline_entries=baseline_entries
     )
 
     fallback["strict_solver_status"] = strict["solver_status"]

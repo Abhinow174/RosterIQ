@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Management from "./management";
 import {
   LayoutDashboard, CalendarDays, UsersRound,
@@ -54,7 +54,23 @@ type Conflict = {
   blocked_candidates?: Record<string, number>;
   repair_options?: { date: string; new_status: string; removed_allocations: number; reason: string }[];
 };
+type Strategy = "maximum_coverage" | "fair_scheduling" | "employee_preferences" | "minimum_disruption";
+const STRATEGIES: Record<Strategy, {label: string; description: string}> = {
+  maximum_coverage: {label: "Maximum coverage", description: "Prioritise coverage, then primary assignments, proficiency and preferences."},
+  fair_scheduling: {label: "Fair scheduling", description: "Reduce capacity-adjusted workload differences and unequal weekend offs."},
+  employee_preferences: {label: "Employee preferences", description: "Prioritise requested working and off days by their priority."},
+  minimum_disruption: {label: "Minimum disruption", description: "Keep the existing draft as similar as possible while satisfying current rules."},
+};
+type Quality = {
+  utilization_spread: number | null;
+  weekend_off_spread: number | null;
+  preference_satisfaction: number | null;
+  total_allocations: number;
+  backup_allocations: number;
+  backup_percentage: number | null;
+};
 type Validation = {
+  quality?: Quality | null;
   is_valid: boolean;
   coverage_percentage: number;
   required_staff_slots: number;
@@ -82,6 +98,30 @@ type Data = {
   holidays: { id: string; holiday_date: string; name: string }[];
   coverage_overrides?: { id: string; brand_process_id: string; work_date: string; minimum_staff: number }[];
 };
+type RegenerationProposal = {
+  base: Entry[];
+  baseData: Data;
+  month: string;
+  baseline: Validation;
+  entries: Entry[];
+  validation: Validation;
+  solverStatus: string;
+  mode: string;
+};
+type ComparisonPlan = {
+  id: string;
+  label: string;
+  context: string;
+  validation: Validation;
+  entries?: Entry[];
+};
+type StrategyPlan = ComparisonPlan & {
+  entries: Entry[];
+  strategy: Strategy | null;
+  data: Data;
+  month: string;
+  meta: string;
+};
 type SavedRoster = {
   id: string; name: string; roster_month: string; status: string;
   created_at: string; diagnostics: Validation;
@@ -89,6 +129,7 @@ type SavedRoster = {
 type SolverResult = {
   entries: Entry[]; validation: Validation | null;
   solver_status: string; mode: string; solve_time_seconds: number;
+  strategy?: Strategy;
 };
 
 const STATUS: Record<string, { label: string; short: string }> = {
@@ -109,6 +150,7 @@ const NAV = [
   { name: "Leave & holidays", icon: CalendarCheck },
   { name: "Conflicts", icon: ShieldAlert },
   { name: "Coverage", icon: CalendarCheck },
+  { name: "Compare rosters", icon: Layers3 },
   { name: "Configuration", icon: Layers3 },
 ];
 
@@ -154,6 +196,18 @@ export default function Home() {
   }, [repairPreview]);
   const [meta, setMeta] = useState("");
   const [saved, setSaved] = useState<SavedRoster[]>([]);
+  const [autoRegenerate, setAutoRegenerate] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [regenerationProposal, setRegenerationProposal] = useState<RegenerationProposal | null>(null);
+  const [compareLeftId, setCompareLeftId] = useState("");
+  const [compareRightId, setCompareRightId] = useState("");
+  const [strategy, setStrategy] = useState<Strategy>("maximum_coverage");
+  const [draftStrategy, setDraftStrategy] = useState<Strategy | null>(null);
+  const [alternatives, setAlternatives] = useState<StrategyPlan[]>([]);
+  const [savedComparisonEntries, setSavedComparisonEntries] = useState<Record<string, Entry[]>>({});
+  const planSequence = useRef(0);
+  const configRequest = useRef(0);
+  const configPending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -186,6 +240,19 @@ export default function Home() {
     setEntries([]);
     setValidation(null);
     setRepairPreview(null);
+    setRegenerationProposal(null);
+    setCompareLeftId("");
+    setCompareRightId("");
+    setAlternatives([]);
+    setDraftStrategy(null);
+    setStrategy("maximum_coverage");
+    setSavedComparisonEntries({});
+    configRequest.current += 1;
+    if (configPending.current) {
+      configPending.current = false;
+      setBusy(false);
+      setAutoBusy(false);
+    }
     setData(null);
     setMeta("");
     setError("");
@@ -285,17 +352,321 @@ export default function Home() {
   }
 
   async function configurationChanged() {
+    const requestId = ++configRequest.current;
+    const stillCurrent = () => requestId === configRequest.current;
+    const base = entries;
+    let checked: Validation | null = null;
+    configPending.current = true;
+    setBusy(true);
+    setAutoBusy(true);
+    setError("");
+    setNotice("");
+    setRepairPreview(null);
+    setRegenerationProposal(null);
+    setAlternatives([]);
+    setDraftStrategy(null);
+    setEditing(null);
     try {
       const updated = await request<Data>(`/api/data?year=${year}&month=${monthNum}`);
+      if (!stillCurrent()) return;
       setData(updated);
-      if (entries.length) {
-        setMeta("Configuration changed · revalidated");
-        await validate(entries);
+      if (!base.length) {
+        setNotice("Configuration updated. Generate a roster for this month when ready.");
+        return;
       }
+      checked = await request<Validation>("/api/rosters/validate", {
+        method: "POST",
+        body: JSON.stringify({ year, month: monthNum, entries: base })
+      });
+      if (!stillCurrent()) return;
+      setValidation(checked);
+      setMeta("Configuration changed · revalidated");
+      if (checked.is_valid) {
+        setNotice("Configuration updated. The current roster still satisfies all mandatory rules and coverage.");
+        return;
+      }
+      if (!autoRegenerate) {
+        setNotice("Configuration updated. Conflicts detected; review them or generate a revised draft.");
+        return;
+      }
+      setNotice("Configuration changed and invalidated the roster. Generating a reviewed alternative…");
+      const result = await request<SolverResult>("/api/rosters/generate", {
+        method: "POST",
+        body: JSON.stringify({ year, month: monthNum, strategy: "minimum_disruption", baseline_entries: base })
+      });
+      if (!stillCurrent()) return;
+      if (result.strategy !== "minimum_disruption") {
+        throw new Error("Backend does not yet support strategy generation. Restart or redeploy the updated backend.");
+      }
+      if (!result.validation || !result.entries?.length ||
+          !["OPTIMAL", "FEASIBLE"].includes(result.solver_status)) {
+        setNotice("No alternative draft was returned within the solver limits. The current roster and its conflict report are unchanged.");
+        return;
+      }
+      setRegenerationProposal({
+        base,
+        baseData: updated,
+        month,
+        baseline: checked,
+        entries: result.entries,
+        validation: result.validation,
+        solverStatus: result.solver_status,
+        mode: result.mode,
+      });
+      setCompareLeftId("draft");
+      setCompareRightId("proposal");
+      setNotice("A revised roster is ready to review. Your current draft has not been replaced or saved.");
     } catch (err) {
-      setValidation(null);
+      if (!stillCurrent()) return;
+      if (!checked) setValidation(null);
       setError((err as Error).message);
+    } finally {
+      if (stillCurrent()) {
+        configPending.current = false;
+        setBusy(false);
+        setAutoBusy(false);
+      }
     }
+  }
+
+  function regenerationImproves(proposal: RegenerationProposal) {
+    const prior = proposal.baseline;
+    const next = proposal.validation;
+    return next.is_valid || (
+      next.hard_violations.length === 0 &&
+      next.uncovered_staff_slots <= prior.uncovered_staff_slots &&
+      (next.hard_violations.length < prior.hard_violations.length ||
+       next.uncovered_staff_slots < prior.uncovered_staff_slots)
+    );
+  }
+
+  function acceptRegeneratedDraft() {
+    const proposal = regenerationProposal;
+    if (!proposal || busy) return;
+    if (proposal.base !== entries || proposal.baseData !== data ||
+        proposal.month !== month || proposal.baseline !== validation) {
+      setRegenerationProposal(null);
+      setError("Your draft or configuration changed after generation. Please regenerate from the latest configuration.");
+      return;
+    }
+    if (!regenerationImproves(proposal)) {
+      setError("The proposed roster is not demonstrably better on mandatory violations and uncovered staff slots.");
+      return;
+    }
+    setEntries(proposal.entries);
+    setValidation(proposal.validation);
+    setDraftStrategy("minimum_disruption");
+    setMeta(`Minimum disruption · ${proposal.solverStatus} · ${proposal.mode}`);
+    setRegenerationProposal(null);
+    setRepairPreview(null);
+    setNotice("Revised roster accepted as the working draft. Save separately to persist it.");
+    setPage("Monthly roster");
+  }
+
+  function rosterComparisonOptions(): ComparisonPlan[] {
+    const options: ComparisonPlan[] = [];
+    if (entries.length && validation) {
+      options.push({ id: "draft", label: draftStrategy ? `Draft · ${STRATEGIES[draftStrategy].label}` : "Current draft", context: "Current validation · unsaved", validation, entries });
+    }
+    if (regenerationProposal && regenerationProposal.month === month &&
+        regenerationProposal.base === entries && regenerationProposal.baseData === data &&
+        regenerationProposal.baseline === validation) {
+      options.push({ id: "proposal", label: "Regenerated proposal", context: "Current validation · not applied", validation: regenerationProposal.validation, entries: regenerationProposal.entries });
+    }
+    options.push(...alternatives.filter(plan => plan.data === data && plan.month === month));
+    for (const record of saved) {
+      if (!record.roster_month?.startsWith(month) || !record.diagnostics ||
+          typeof record.diagnostics.coverage_percentage !== "number" ||
+          !Array.isArray(record.diagnostics.hard_violations) ||
+          !Array.isArray(record.diagnostics.coverage_gaps)) continue;
+      options.push({
+        id: record.id,
+        label: record.name || `Saved roster ${record.id.slice(0,8)}`,
+        context: `Saved snapshot · ${new Date(record.created_at).toLocaleString()}`,
+        validation: record.diagnostics,
+        entries: savedComparisonEntries[record.id],
+      });
+    }
+    return options;
+  }
+
+  function renderRegenerationProposal() {
+    const proposal = regenerationProposal;
+    if (!proposal) return null;
+    const fresh = proposal.base === entries && proposal.baseData === data &&
+      proposal.month === month && proposal.baseline === validation;
+    const improved = fresh && regenerationImproves(proposal);
+    return <section className="card regeneration-card">
+      <div className="card-head"><div><h2>Revised roster proposal</h2><p className="muted">{proposal.solverStatus} · {readable(proposal.mode)} · Not saved</p></div><span className="pill">{proposal.validation.is_valid ? "All checks passed" : "Needs attention"}</span></div>
+      <div className="regeneration-metrics">
+        <div><small>Coverage</small><strong>{proposal.baseline.coverage_percentage}% → {proposal.validation.coverage_percentage}%</strong></div>
+        <div><small>Uncovered staff slots</small><strong>{proposal.baseline.uncovered_staff_slots} → {proposal.validation.uncovered_staff_slots}</strong></div>
+        <div><small>Mandatory violations</small><strong>{proposal.baseline.hard_violations.length} → {proposal.validation.hard_violations.length}</strong></div>
+      </div>
+      <p className="muted">{!fresh ? "This proposal is stale because the draft or configuration changed." : improved ? "Review and accept this candidate to make it your working draft. No changes are saved automatically." : "This candidate contains mandatory violations or does not improve the existing conflict totals. Keep your draft or review the remaining conflicts."}</p>
+      <div className="actions planning-actions">
+        <button className="button" onClick={()=>{setCompareLeftId("draft");setCompareRightId("proposal");setPage("Compare rosters");}}>Compare plans</button>
+        <button className="button" onClick={()=>setRegenerationProposal(null)}>Discard proposal</button>
+        <button className="button primary" disabled={!improved || busy} onClick={acceptRegeneratedDraft}>Accept revised draft</button>
+      </div>
+    </section>;
+  }
+
+  async function loadComparisonEntries(left: ComparisonPlan, right: ComparisonPlan) {
+    setBusy(true);
+    setError("");
+    try {
+      const missing = [left, right].filter(plan => !plan.entries);
+      const results = await Promise.all(missing.map(async plan => {
+        const record = await request<SavedRoster & {entries: Entry[]}>(`/api/rosters/${plan.id}`);
+        return [plan.id, record.entries] as const;
+      }));
+      setSavedComparisonEntries(previous => ({ ...previous, ...Object.fromEntries(results) }));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function entryDifferences(a: Entry[], b: Entry[]) {
+    const key = (e: Entry) => `${e.employee_id}:${e.work_date}`;
+    const before = new Map(a.map(e => [key(e), e]));
+    const after = new Map(b.map(e => [key(e), e]));
+    let statusChanges = 0, added = 0, removed = 0, updated = 0;
+    const details: {key: string; employee: string; date: string; status: string; added: string[]; removed: string[]; updated: string[]}[] = [];
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+      const old = before.get(id), next = after.get(id);
+      const oldAlloc = new Map((old?.allocations || []).map(item => [item.brand_process_id, item]));
+      const newAlloc = new Map((next?.allocations || []).map(item => [item.brand_process_id, item]));
+      const newItems = [...newAlloc.values()].filter(item => !oldAlloc.has(item.brand_process_id));
+      const removedItems = [...oldAlloc.values()].filter(item => !newAlloc.has(item.brand_process_id));
+      const updatedItems = [...newAlloc.values()].filter(item => {
+        const prior = oldAlloc.get(item.brand_process_id);
+        return prior && (prior.workload_units !== item.workload_units || prior.is_backup !== item.is_backup);
+      });
+      const changed = old?.status !== next?.status;
+      if (changed) statusChanges++;
+      added += newItems.length; removed += removedItems.length; updated += updatedItems.length;
+      if (changed || newItems.length || removedItems.length || updatedItems.length) {
+        const e = next || old!;
+        const oldStatus = old ? (STATUS[old.status]?.label || old.status) : "No entry";
+        const newStatus = next ? (STATUS[next.status]?.label || next.status) : "No entry";
+        const label = (item: Allocation) => requirementMap[item.brand_process_id] ? allocationLabel(item) : item.brand_process_id;
+        details.push({key:id, employee:employeeMap[e.employee_id]?.full_name || e.employee_id,
+          date:e.work_date, status:changed ? `${oldStatus} → ${newStatus}` : newStatus,
+          added:newItems.map(label), removed:removedItems.map(label), updated:updatedItems.map(label)});
+      }
+    }
+    details.sort((x,y)=>x.date.localeCompare(y.date) || x.employee.localeCompare(y.employee));
+    return {statusChanges, added, removed, updated, details};
+  }
+
+  async function useAlternative(plan: StrategyPlan) {
+    if (busy || plan.data !== data || plan.month !== month || plan.validation.hard_violations.length) return;
+    const requestId = configRequest.current;
+    setBusy(true);
+    setError("");
+    try {
+      const checked = await request<Validation>("/api/rosters/validate", {
+        method: "POST", body: JSON.stringify({year, month: monthNum, entries: plan.entries}),
+      });
+      if (requestId !== configRequest.current) return;
+      if (checked.hard_violations.length || checked.uncovered_staff_slots > plan.validation.uncovered_staff_slots) {
+        setError("Current server validation found new mandatory issues or worsened coverage. Generate another alternative from the latest configuration.");
+        return;
+      }
+      if (entries.length && validation && data) {
+        const previous: StrategyPlan = {
+          id: `alternative-${++planSequence.current}`,
+          label: draftStrategy ? `Previous draft · ${STRATEGIES[draftStrategy].label}` : "Previous draft",
+          context: "Current configuration · unsaved",
+          entries, validation, data, month, strategy: draftStrategy, meta,
+        };
+        setAlternatives(old => [previous, ...old.filter(item => item.id !== plan.id)].slice(0, 6));
+      } else {
+        setAlternatives(old => old.filter(item => item.id !== plan.id));
+      }
+      setEntries(plan.entries);
+      setValidation(checked);
+      setDraftStrategy(plan.strategy);
+      setMeta(plan.meta);
+      setRepairPreview(null);
+      setRegenerationProposal(null);
+      setEditing(null);
+      setNotice("Selected plan revalidated and adopted as your working draft. Save separately to persist it.");
+      setPage("Monthly roster");
+    } catch (err) {
+      if (requestId === configRequest.current) setError((err as Error).message);
+    } finally {
+      if (requestId === configRequest.current) setBusy(false);
+    }
+  }
+
+  function renderRosterComparison() {
+    const plans = rosterComparisonOptions();
+    const left = plans.find(plan => plan.id === compareLeftId) || plans[0];
+    const right = plans.find(plan => plan.id === compareRightId && plan.id !== left?.id) ||
+      plans.find(plan => plan.id !== left?.id);
+    const changes = left?.entries && right?.entries ? entryDifferences(left.entries, right.entries) : null;
+    const candidate = alternatives.find(plan => plan.id === right?.id && plan.data === data && plan.month === month);
+    const rows: {label:string; a:number|null; b:number|null; suffix:string; direction:number}[] = left && right ? [
+      {label: "Coverage", a: left.validation.coverage_percentage, b: right.validation.coverage_percentage, suffix: "%", direction: 1},
+      {label: "Required staff slots", a: left.validation.required_staff_slots, b: right.validation.required_staff_slots, suffix: "", direction: 0},
+      {label: "Covered staff slots", a: left.validation.covered_staff_slots, b: right.validation.covered_staff_slots, suffix: "", direction: 1},
+      {label: "Uncovered staff slots", a: left.validation.uncovered_staff_slots, b: right.validation.uncovered_staff_slots, suffix: "", direction: -1},
+      {label: "Mandatory violations", a: left.validation.hard_violations.length, b: right.validation.hard_violations.length, suffix: "", direction: -1},
+      {label: "Coverage gaps", a: left.validation.coverage_gaps.length, b: right.validation.coverage_gaps.length, suffix: "", direction: -1},
+      {label: "Workload utilisation spread", a: left.validation.quality?.utilization_spread ?? null, b: right.validation.quality?.utilization_spread ?? null, suffix: " pp", direction: -1},
+      {label: "Weekend-off spread (days)", a: left.validation.quality?.weekend_off_spread ?? null, b: right.validation.quality?.weekend_off_spread ?? null, suffix: "", direction: -1},
+      {label: "Weighted preference satisfaction", a: left.validation.quality?.preference_satisfaction ?? null, b: right.validation.quality?.preference_satisfaction ?? null, suffix: "%", direction: 1},
+      {label: "Backup allocations", a: left.validation.quality?.backup_allocations ?? null, b: right.validation.quality?.backup_allocations ?? null, suffix: "", direction: 0},
+      {label: "Backup share", a: left.validation.quality?.backup_percentage ?? null, b: right.validation.quality?.backup_percentage ?? null, suffix: "%", direction: 0},
+    ] : [];
+    return <>
+      {renderRegenerationProposal()}
+      <section className="card comparison-card">
+        <div className="card-head"><div><h2>Compare roster plans</h2><p className="muted">{monthLabel} · {STRATEGIES[strategy].description}</p></div></div>
+        {plans.length < 2 ? <div className="empty"><Layers3 size={32}/><h3>Two roster plans are needed</h3><p>Generate a draft, choose a different strategy above, then generate an alternative. Saved versions also appear here.</p><button className="button" onClick={()=>setPage("Monthly roster")}>Open monthly roster</button></div>
+          : <>
+            <div className="comparison-selectors">
+              <label className="field">Plan A<select value={left?.id || ""} onChange={e=>{setCompareLeftId(e.target.value);if(e.target.value===right?.id)setCompareRightId("");}}>
+                {plans.map(plan=><option key={plan.id} value={plan.id}>{plan.label}</option>)}
+              </select><small className="muted">{left?.context}</small></label>
+              <label className="field">Plan B<select value={right?.id || ""} onChange={e=>setCompareRightId(e.target.value)}>
+                {plans.filter(plan=>plan.id!==left?.id).map(plan=><option key={plan.id} value={plan.id}>{plan.label}</option>)}
+              </select><small className="muted">{right?.context}</small></label>
+            </div>
+            <div className="comparison-note">Saved plans use the validation snapshot recorded when they were saved. Plans from different configurations may have different staffing requirements; they have not been revalidated against identical inputs here.</div>
+            <div className="table-scroll"><table className="comparison-table"><thead><tr><th>Metric</th><th>Plan A</th><th>Plan B</th><th>Change (B − A)</th></tr></thead>
+            <tbody>
+              <tr><td>Validation</td><td>{left?.validation.is_valid ? "Valid" : "Needs attention"}</td><td>{right?.validation.is_valid ? "Valid" : "Needs attention"}</td><td>—</td></tr>
+              {rows.map(row=>{
+                const diff = row.a === null || row.b === null ? null : Number((row.b-row.a).toFixed(2));
+                const comparable = left?.validation.required_staff_slots === right?.validation.required_staff_slots;
+                const signal = comparable && diff !== null ? diff*row.direction : 0;
+                return <tr key={row.label}><td>{row.label}</td><td>{row.a === null ? "—" : row.a.toLocaleString()+row.suffix}</td><td>{row.b === null ? "—" : row.b.toLocaleString()+row.suffix}</td><td className={signal>0?"comparison-positive":signal<0?"comparison-negative":""}>{diff === null ? "—" : (diff>0?"+":"")+diff.toLocaleString()+(row.suffix === "%" || row.suffix === " pp" ? " pp" : "")}</td></tr>;
+              })}
+            </tbody></table></div>
+            <p className="muted">Smaller spreads indicate more even workload and weekend offs. Workload is measured against each employee’s working-day capacity. Preference scores are weighted by configured priority; — means unavailable, no preferences, or a hard-rule violation. Different strategies may trade primary coverage for fairness, and a time-limited feasible result is not proof of optimality.</p>
+            {changes ? <div className="strategy-difference">
+              <h3>Schedule differences (B − A)</h3>
+              <div className="regeneration-metrics">
+                <div><small>Changed employee-days</small><strong>{changes.details.length}</strong></div>
+                <div><small>Status changes</small><strong>{changes.statusChanges}</strong></div>
+                <div><small>Allocations added / removed</small><strong>{changes.added} / {changes.removed}</strong></div>
+                <div><small>Allocation details changed</small><strong>{changes.updated}</strong></div>
+              </div>
+              {changes.details.length ? <details><summary>Inspect affected employees and dates</summary><div className="table-scroll"><table className="comparison-table"><thead><tr><th>Employee</th><th>Date</th><th>Status</th><th>Allocations</th></tr></thead><tbody>
+                {changes.details.slice(0,50).map(item=><tr key={item.key}><td>{item.employee}</td><td>{item.date}</td><td>{item.status}</td><td>{item.added.length>0 && <div>+ {item.added.join(", ")}</div>}{item.removed.length>0 && <div>− {item.removed.join(", ")}</div>}{item.updated.length>0 && <div>Updated: {item.updated.join(", ")}</div>}</td></tr>)}
+              </tbody></table></div>{changes.details.length>50 && <p className="muted">Showing the first 50 affected employee-days.</p>}</details>
+              : <p className="muted">The selected schedules are identical. This can legitimately happen when constraints or objectives favour the same plan.</p>}
+            </div> : left && right && <button className="button" disabled={busy} onClick={()=>loadComparisonEntries(left,right)}>Load schedule differences</button>}
+            {candidate && <div className="strategy-accept"><p className="muted">{candidate.validation.hard_violations.length ? "This plan has mandatory violations and cannot be adopted." : candidate.validation.uncovered_staff_slots > 0 ? "This is a best-effort plan with uncovered staffing. Review before adopting." : "This plan satisfies mandatory validation. Adopting it only changes your working draft."}</p>
+              <button className="button primary" disabled={busy || candidate.validation.hard_violations.length>0} onClick={()=>useAlternative(candidate)}>Use Plan B as draft</button></div>}
+          </>}
+      </section>
+    </>;
   }
 
   const demandByDay = dates.map(day => {
@@ -446,12 +817,23 @@ export default function Home() {
     }
     setEntries(repairPreview.entries);
     setValidation(repairPreview.validation);
+    setDraftStrategy(null);
     setMeta("Manual repair · server validated");
     setNotice("Validated repair applied to the draft. Save the roster to persist the changes.");
     setRepairPreview(null);
   }
 
   async function generate() {
+    if (!data || busy || loading) return;
+    if (strategy === "minimum_disruption" && !entries.length) {
+      setError("Generate or load a baseline roster before choosing minimum disruption.");
+      return;
+    }
+    if (entries.length && !validation) {
+      setError("Validate the current draft before generating an alternative.");
+      return;
+    }
+    const requestId = configRequest.current;
     setBusy(true);
     setError("");
     setNotice("");
@@ -460,28 +842,41 @@ export default function Home() {
       const result = await request<SolverResult>(
         "/api/rosters/generate", {
           method: "POST",
-          body: JSON.stringify({ year, month: monthNum }),
+          body: JSON.stringify({ year, month: monthNum, strategy,
+            ...(strategy === "minimum_disruption" ? {baseline_entries: entries} : {}) }),
         }
       );
-
-      if (!result.validation) {
-        throw new Error(
-          `No roster returned. Solver: ${result.solver_status}`
-        );
+      if (requestId !== configRequest.current) return;
+      if (result.strategy !== strategy) {
+        throw new Error("The backend does not yet support the selected strategy. Restart or redeploy the updated backend.");
       }
-
-      setEntries(result.entries);
-      setValidation(result.validation);
-      setMeta(
-        `${result.solver_status} · ${result.mode} · ` +
-        `${result.solve_time_seconds.toFixed(2)}s`
-      );
-      setPage("Monthly roster");
-      setNotice("Roster generated and validated successfully.");
+      if (!result.validation || !result.entries.length) {
+        throw new Error(`No roster returned. Solver: ${result.solver_status}`);
+      }
+      const description = `${STRATEGIES[strategy].label} · ${result.solver_status} · ${result.mode} · ${result.solve_time_seconds.toFixed(2)}s`;
+      if (entries.length && validation) {
+        const candidate: StrategyPlan = {
+          id: `alternative-${++planSequence.current}`, label: STRATEGIES[strategy].label,
+          context: `${result.solver_status} · ${result.solve_time_seconds.toFixed(2)}s · not applied`,
+          entries: result.entries, validation: result.validation, strategy, data, month, meta: description,
+        };
+        setAlternatives(previous => [candidate, ...previous].slice(0, 6));
+        setCompareLeftId("draft");
+        setCompareRightId(candidate.id);
+        setPage("Compare rosters");
+        setNotice("Alternative generated. Compare it with your current draft before adopting it.");
+      } else {
+        setEntries(result.entries);
+        setValidation(result.validation);
+        setDraftStrategy(strategy);
+        setMeta(description);
+        setPage("Monthly roster");
+        setNotice(result.validation.is_valid ? "Roster generated and validated." : "Best-effort roster generated. Review any conflicts.");
+      }
     } catch (err) {
-      setError((err as Error).message);
+      if (requestId === configRequest.current) setError((err as Error).message);
     } finally {
-      setBusy(false);
+      if (requestId === configRequest.current) setBusy(false);
     }
   }
 
@@ -524,6 +919,7 @@ export default function Home() {
     );
 
     setEntries(changed);
+    setDraftStrategy(null);
     setMeta("Manually edited");
     setEditing(null);
     await validate(changed);
@@ -567,6 +963,7 @@ export default function Home() {
       );
 
       setEntries(roster.entries);
+      setDraftStrategy(null);
       setMeta("Saved roster");
       setPage("Monthly roster");
 
@@ -704,10 +1101,15 @@ export default function Home() {
                 onChange={e => e.target.value && setMonth(e.target.value)} />
             </div>
 
+            <select className="strategy-select" aria-label="Scheduling strategy" title={STRATEGIES[strategy].description}
+              value={strategy} disabled={busy || loading || !data}
+              onChange={e=>setStrategy(e.target.value as Strategy)}>
+              {(Object.keys(STRATEGIES) as Strategy[]).map(id=><option key={id} value={id} disabled={id==="minimum_disruption" && !entries.length}>{STRATEGIES[id].label}</option>)}
+            </select>
             <button className="button primary" onClick={generate}
               disabled={busy || loading || !data}>
               {busy ? <RefreshCw className="spin" size={17} /> : <Sparkles size={17} />}
-              {busy ? "Processing..." : "Generate roster"}
+              {busy ? "Processing..." : entries.length ? "Generate alternative" : "Generate roster"}
             </button>
           </div>
         </header>
@@ -916,7 +1318,16 @@ export default function Home() {
               </div>
             </section>}
 
-            {page === "Configuration" && <Management onChanged={configurationChanged}/>}
+            {page === "Configuration" && <>
+              <section className="card auto-planning-card">
+                <div className="card-head"><h2>Roster response to configuration changes</h2></div>
+                <label className="auto-regenerate-toggle"><input type="checkbox" checked={autoRegenerate} disabled={autoBusy || busy} onChange={e=>setAutoRegenerate(e.target.checked)}/><span><strong>Automatically generate a revised draft when changes create conflicts</strong><small>Revalidate first; if the roster is invalid, run the solver. You'll review the proposed schedule before replacing your draft. Saves remain manual.</small></span></label>
+                {autoBusy && <p className="muted" role="status">Updating configuration and checking the roster…</p>}
+              </section>
+              {renderRegenerationProposal()}
+              <Management onChanged={configurationChanged}/>
+            </>}
+            {page === "Compare rosters" && renderRosterComparison()}
             {page === "Coverage" && <section className="card roster-card">
               <div className="card-head"><div><h2>Daily process coverage</h2><p className="muted">Assigned / required staff · {monthLabel}</p></div></div>
               {!validation && <p className="muted">Generate or validate a roster to see assigned staffing. Requirements are shown below.</p>}

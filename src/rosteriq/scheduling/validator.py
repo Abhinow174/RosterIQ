@@ -312,7 +312,50 @@ def validate_roster(data, entries):
             "blocked_candidates": dict(blocked)
         })
 
+    # Quality scores describe validated allocations, including best-effort
+    # schedules. Do not score drafts with hard-rule errors as fair/optimal.
+    quality = None
+    if not violations:
+        utilizations = []
+        weekend_off_counts = []
+        for eid, employee in employees.items():
+            current = [(d, entries_by_key[(eid, d)]) for d in ctx["days"]]
+            capacity = employee["daily_capacity"] * sum(e["status"] == "working" for _, e in current)
+            if capacity > 0:
+                utilizations.append(
+                    100 * sum(workloads[(eid, d)] for d, _ in current) // capacity
+                )
+                weekend_days = [(d, e) for d, e in current
+                                if d.weekday() >= 5 and (eid, d) not in ctx["unavailable"]]
+                if weekend_days:
+                    weekend_off_counts.append(sum(e["status"] == "weekly_off" for _, e in weekend_days))
+        total_weight = satisfied_weight = 0
+        for pref in data.get("preferences", []):
+            key = (pref["employee_id"], date.fromisoformat(pref["preferred_date"]))
+            entry = entries_by_key.get(key)
+            if not entry:
+                continue
+            weight = pref["priority"]
+            total_weight += weight
+            wants_work = pref["preference_type"] != "prefer_off"
+            if (entry["status"] == "working") == wants_work:
+                satisfied_weight += weight
+        allocations_count = sum(len(people) for people in coverage.values())
+        backups_count = sum(
+            ctx["eligible"][pid][eid]["assignment_type"] == "backup"
+            for (pid, _), people in coverage.items() for eid in people
+        )
+        quality = {
+            "utilization_spread": max(utilizations) - min(utilizations) if utilizations else None,
+            "weekend_off_spread": max(weekend_off_counts) - min(weekend_off_counts) if weekend_off_counts else None,
+            "preference_satisfaction": round(100 * satisfied_weight / total_weight, 2) if total_weight else None,
+            "total_allocations": allocations_count,
+            "backup_allocations": backups_count,
+            "backup_percentage": round(100 * backups_count / allocations_count, 2) if allocations_count else None,
+        }
+
     return {
+        "quality": quality,
         "is_valid": not violations and not gaps,
         "coverage_percentage": round(
             100 * total_covered / total_required, 2

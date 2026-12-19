@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api", tags=["Roster"])
 solver_slot = BoundedSemaphore(1)
 
 
-class GenerateRequest(BaseModel):
+class MonthRequest(BaseModel):
     year: int = Field(ge=2020, le=2100)
     month: int = Field(ge=1, le=12)
 
@@ -55,7 +55,15 @@ class RosterEntry(BaseModel):
     is_manual_override: bool = False
 
 
-class ValidateRequest(GenerateRequest):
+class GenerateRequest(MonthRequest):
+    strategy: Literal[
+        "maximum_coverage", "fair_scheduling",
+        "employee_preferences", "minimum_disruption"
+    ] = "maximum_coverage"
+    baseline_entries: list[RosterEntry] | None = Field(default=None, max_length=10000)
+
+
+class ValidateRequest(MonthRequest):
     entries: list[RosterEntry] = Field(
         max_length=10000
     )
@@ -99,6 +107,14 @@ def get_data(
 @router.post("/rosters/generate")
 def generate(request: GenerateRequest):
 
+    if request.strategy == "minimum_disruption" and not request.baseline_entries:
+        raise HTTPException(status_code=422, detail="Generate or load a baseline roster first")
+    if request.baseline_entries and any(
+        (e.work_date.year, e.work_date.month) != (request.year, request.month)
+        for e in request.baseline_entries
+    ):
+        raise HTTPException(status_code=422, detail="Baseline entries must belong to the selected month")
+
     if not solver_slot.acquire(blocking=False):
         raise HTTPException(
             status_code=429,
@@ -108,8 +124,13 @@ def generate(request: GenerateRequest):
     try:
         return roster_service.generate(
             request.year,
-            request.month
+            request.month,
+            strategy=request.strategy,
+            baseline_entries=[e.model_dump(mode="json") for e in request.baseline_entries]
+            if request.baseline_entries else None
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
         solver_slot.release()
 
