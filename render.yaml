@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: rosteriq-api
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: uv sync --locked --no-dev
+    startCommand: uv run --no-sync uvicorn rosteriq.main:app --app-dir src --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: APP_ENV
+        value: production
+      - key: FRONTEND_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: ROSTER_ADMIN_KEY
+        sync: false
+      - key: ROSTER_SOLVER_WORKERS
+        value: "2"
+      - key: ROSTER_SOLVER_TIME_LIMIT
+        value: "25"

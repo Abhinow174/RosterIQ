@@ -1,0 +1,52 @@
+
+# Environment secrets
+.env
+.env.local
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Frontend
+node_modules/
+.next/
+
+# macOS
+.DS_Store
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Node.js
+node_modules/
+.next/
+
+# Supabase
+supabase/.temp/
+
+# macOS
+.DS_Store
+
+# Deployment safety
+.env
+.env.*
+!.env.example
+!frontend/.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+.next/
+.vercel/
+supabase/.temp/
+debug_roster.json
+.DS_Store
