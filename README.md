@@ -9,9 +9,9 @@ RosterIQ is a browser-based workforce planning tool that generates and validates
 
 ## Demo links
 
-- Application: add the deployed Vercel URL here.
-- Backend API: add the deployed Render URL here.
-- LinkedIn: add the author's profile URL here.
+- Application: https://roster-iq-lime.vercel.app
+- Backend API: https://rosteriq-wl4w.onrender.com
+- LinkedIn: https://www.linkedin.com/in/abhinavsingh174/
 
 ## Features
 
@@ -22,7 +22,7 @@ RosterIQ is a browser-based workforce planning tool that generates and validates
 - Mandatory weekly offs, approved leave, compensatory offs, and unavailability.
 - Employee preferences, capacity limits, and primary-resource preference.
 - Strict optimisation and best-effort fallback for infeasible coverage.
-- Independent validation, actionable conflict information, and ranked backup candidates.
+- Independent validation, detailed conflict diagnostics, ranked backup candidates, and server-validated repair previews.
 - Company, pod, brand, process, and employee-focused schedule views.
 - Manual edits with revalidation, daily coverage view, and CSV export.
 - Administrative configuration and atomic versioned roster saving in Supabase.
@@ -147,7 +147,7 @@ Open http://localhost:3000.
 From the repository root:
 
 ```bash
-PYTHONPATH=src uv run pytest -q tests/test_scheduling.py
+PYTHONPATH=src uv run pytest -q tests/test_scheduling.py tests/test_conflict_details.py
 PYTHONPATH=src uv run python scripts/test_scheduler.py
 uv run python scripts/smoke_api.py
 cd frontend && npm run build
